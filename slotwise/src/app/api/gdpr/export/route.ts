@@ -1,9 +1,11 @@
 import { createAdmin, createClient } from '@/lib/server'
+import { hasFreshCaptchaVerification } from '@/lib/auth-security'
 
 export async function GET() {
   const sb = await createClient()
   const { data: { user } } = await sb.auth.getUser()
   if (!user) return new Response('unauthorized', { status: 401 })
+  if (!(await hasFreshCaptchaVerification(sb, user.id))) return new Response('human verification required', { status: 403, headers: { 'Cache-Control': 'no-store' } })
 
   // Explicit user filters: store owners can also read other customers' rows through RLS, so never rely on RLS alone here.
   const admin = createAdmin()

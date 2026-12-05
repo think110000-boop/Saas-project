@@ -6,10 +6,10 @@ import { back, explain, session } from '@/lib/act'
 import { createAdmin, createClient, getStripe } from '@/lib/server'
 import { MOCK_STORES } from '@/lib/mock-stores'
 import { safeNext, toCents } from '@/lib/util'
-import { getIntegrationMode, getStripePriceId, getStripeSecretKey, getStripeWebhookSecret } from '@/lib/integration-secrets'
-import { authIdentityHash, reserveAuthLoginAttempt, clearAuthLoginFailures, recordAuthLoginFailure, requireAuthCaptcha, getSupabaseAuthCaptchaToken } from '@/lib/auth-security'
+import { getSiteUrl, getStripePriceId, getStripeSecretKey, getStripeWebhookSecret } from '@/lib/integration-secrets'
+import { authIdentityHash, reserveAuthLoginAttempt, clearAuthLoginFailures, recordAuthLoginFailure, releaseAuthLoginAttempt, requireAuthCaptcha, getSupabaseAuthCaptchaToken } from '@/lib/auth-security'
 
-const SITE = () => process.env.SITE_URL ?? 'http://localhost:3000'
+const SITE = () => getSiteUrl()
 const uuid = z.string().uuid()
 
 const slugOf = (fd: FormData) => {
@@ -21,6 +21,18 @@ const dash = (fd: FormData) => `/dashboard?org=${slugOf(fd)}`
 async function hasRole(sb: Awaited<ReturnType<typeof createClient>>, org: string, ...roles: string[]) {
   const { data } = await sb.rpc('org_role_of', { p_org: org })
   return roles.includes(data)
+}
+
+async function stripeQuota(userId: string, action: 'checkout' | 'refund') {
+  try {
+    const { data, error } = await createAdmin().rpc('consume_stripe_quota', {
+      p_user_id: userId,
+      p_action: action,
+    })
+    return !error && data === 'allowed'
+  } catch {
+    return false
+  }
 }
 
 /** An RLS-filtered UPDATE that touches 0 rows is a permission failure, not a success. */
@@ -36,11 +48,13 @@ const email = z.string().trim().toLowerCase().email().max(254)
 
 export async function googleSignIn(fd: FormData) {
   const next = safeNext(fd.get('next'), '/booking')
+  const site = SITE()
+  if (!site) return back(`/login?next=${encodeURIComponent(next)}`, 'err', 'Sign-in is not configured for this environment.')
   if (!(await requireAuthCaptcha(fd))) return back(`/login?next=${encodeURIComponent(next)}`, 'err', 'Complete human verification before continuing.')
   const sb = await createClient()
   const { data, error } = await sb.auth.signInWithOAuth({
     provider: 'google',
-    options: { redirectTo: `${SITE()}/auth/callback?next=${encodeURIComponent(next)}` },
+    options: { redirectTo: `${site}/auth/callback?next=${encodeURIComponent(next)}` },
   })
   if (error || !data.url) return back(`/login?next=${encodeURIComponent(next)}`, 'err', 'Google sign-in is unavailable right now. Please try again.')
   redirect(data.url)
@@ -56,21 +70,34 @@ export async function signIn(fd: FormData) {
 
   const identityHash = authIdentityHash(p.data.email)
   const status = await reserveAuthLoginAttempt(identityHash)
-  if (!status.allowed) return back(here, 'err', 'Too many unsuccessful sign-in attempts. Try again in 15 minutes.')
+  if (!status.allowed) return back(here, 'err', 'Sign-in could not be completed. Check your details or try again later.')
 
   const sb = await createClient()
-  const { error } = await sb.auth.signInWithPassword({ ...p.data, options: { captchaToken } })
-  if (error) {
-    // Count only rejected credentials. CAPTCHA failures, provider outages and rate limits must not lock out a real user.
-    if (error.code === 'invalid_credentials') {
+  let signInError: { code?: string } | null = null
+  try {
+    const result = await sb.auth.signInWithPassword({ ...p.data, options: { captchaToken } })
+    signInError = result.error
+  } catch {
+    try { await releaseAuthLoginAttempt(identityHash) } catch {
+      return back(here, 'err', 'Sign-in is temporarily unavailable. Please try again later.')
+    }
+    return back(here, 'err', 'Sign-in could not be completed. Please try again later.')
+  }
+
+  if (signInError) {
+    if (signInError.code === 'invalid_credentials') {
       try {
         await recordAuthLoginFailure(identityHash)
       } catch {
         return back(here, 'err', 'Sign-in is temporarily unavailable. Please try again later.')
       }
-      return back(here, 'err', 'Invalid email or password. After three unsuccessful attempts, sign-in is temporarily paused for 15 minutes.')
+      return back(here, 'err', 'Sign-in could not be completed. Check your details or try again later.')
     }
-    return back(here, 'err', 'Sign-in could not be completed. Verify your email or try again later.')
+    // Provider outages, CAPTCHA errors, and account-state errors do not count as bad passwords.
+    try { await releaseAuthLoginAttempt(identityHash) } catch {
+      return back(here, 'err', 'Sign-in is temporarily unavailable. Please try again later.')
+    }
+    return back(here, 'err', 'Sign-in could not be completed. Check your details or try again later.')
   }
 
   try {
@@ -85,6 +112,8 @@ export async function signIn(fd: FormData) {
 export async function signUp(fd: FormData) {
   const next = safeNext(fd.get('next'), '/booking')
   const here = `/login?mode=signup&next=${encodeURIComponent(next)}`
+  const site = SITE()
+  if (!site) return back(here, 'err', 'Sign-up is not configured for this environment.')
   const p = z.object({ email, password: z.string().min(12).max(72) }).safeParse(Object.fromEntries(fd))
   if (!p.success) return back(here, 'err', 'Use a valid email and a password between 12 and 72 characters.')
   const captchaToken = getSupabaseAuthCaptchaToken(fd)
@@ -93,7 +122,7 @@ export async function signUp(fd: FormData) {
   const sb = await createClient()
   const { data, error } = await sb.auth.signUp({
     ...p.data,
-    options: { emailRedirectTo: `${SITE()}/auth/callback?next=${encodeURIComponent(next)}`, captchaToken },
+    options: { emailRedirectTo: `${site}/auth/callback?next=${encodeURIComponent(next)}`, captchaToken },
   })
   if (error) return back(here, 'err', 'Could not create that account. Check the details or try again later.')
 
@@ -127,9 +156,13 @@ export async function buyMockProduct(fd: FormData) {
   // Demo storefronts are deliberately locked to the Slotwise platform's Stripe TEST account.
   // Never create a sample-store Checkout Session using a live-mode secret.
   let sandboxKeyReady = false
-  try { sandboxKeyReady = getIntegrationMode() === 'sandbox' && getStripeSecretKey().startsWith('rk_test_') } catch { /* fail closed */ }
-  if (process.env.STRIPE_MOCK_CHECKOUT_ENABLED !== 'true' || !sandboxKeyReady || !process.env.SITE_URL) {
+  try { sandboxKeyReady = getStripeSecretKey().startsWith('rk_test_') } catch { /* fail closed */ }
+  const site = SITE()
+  if (process.env.STRIPE_MOCK_CHECKOUT_ENABLED !== 'true' || !sandboxKeyReady || !site) {
     return back(here, 'err', 'Demo checkout is not configured. Add the Slotwise Stripe test key and enable mock checkout.')
+  }
+  if (!(await stripeQuota(user.id, 'checkout'))) {
+    return back(here, 'err', 'Too many checkout attempts. Please wait and try again.')
   }
 
   try {
@@ -151,8 +184,8 @@ export async function buyMockProduct(fd: FormData) {
           product_data: { name: `${store.name} — ${product.name}`, description: product.description },
         },
       }],
-      success_url: `${SITE()}${here}?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${SITE()}${here}?checkout=cancelled`,
+      success_url: `${site}${here}?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${site}${here}?checkout=cancelled`,
     })
     if (!checkout.url) return back(here, 'err', 'Stripe did not return a checkout link.')
     redirect(checkout.url)
@@ -174,6 +207,11 @@ export async function buy(fd: FormData) {
   try { getStripeSecretKey(); getStripeWebhookSecret() } catch {
     return back(here, 'err', 'Secure checkout is not configured for this environment.')
   }
+  const site = SITE()
+  if (!site) return back(here, 'err', 'Checkout is not configured for this environment.')
+  if (!(await stripeQuota(user.id, 'checkout'))) {
+    return back(here, 'err', 'Too many checkout attempts. Please wait and try again.')
+  }
 
   // Stock is reserved and the price is read inside one DB transaction.
   const { data: orderId, error } = await createAdmin().rpc('check_and_reserve_inventory', {
@@ -194,8 +232,8 @@ export async function buy(fd: FormData) {
         quantity: i.quantity,
         price_data: { currency: order!.currency.toLowerCase(), unit_amount: i.unit_cents, product_data: { name: i.products?.name ?? 'Item' } },
       })),
-      success_url: `${SITE()}${here}`,
-      cancel_url: `${SITE()}${here}`,
+      success_url: `${site}${here}`,
+      cancel_url: `${site}${here}`,
     })
     const { data: saved, error: saveError } = await createAdmin().from('orders')
       .update({ stripe_session_id: s.id }).eq('id', orderId).eq('user_id', user.id).eq('status', 'pending').select('id').maybeSingle()
@@ -279,7 +317,8 @@ export async function setBooking(fd: FormData) {
 export async function setOrder(fd: FormData) {
   const p = z.object({ id: uuid, op: z.enum(['fulfill', 'refund']) }).safeParse(Object.fromEntries(fd))
   if (!p.success) return back(dash(fd), 'err', 'Invalid request.')
-  const { sb } = await session()
+  const { sb, user } = await session()
+  if (!user) return back(dash(fd), 'err', 'Sign in to manage this order.')
   const { data: o } = await sb.from('orders').select('org_id, status').eq('id', p.data.id).maybeSingle()
   // Order status is finance-critical: only this store's verified owner or the Stripe webhook may change it.
   if (!o || !(await hasRole(sb, o.org_id, 'owner'))) return back(dash(fd), 'err', 'You do not have permission for that.')
@@ -296,6 +335,9 @@ export async function setOrder(fd: FormData) {
   if (!['paid', 'fulfilled'].includes(o.status)) return back(dash(fd), 'err', 'Only paid orders can be refunded.')
   const { data: payment } = await createAdmin().from('orders').select('stripe_payment_intent').eq('id', p.data.id).eq('org_id', o.org_id).maybeSingle()
   if (!payment?.stripe_payment_intent) return back(dash(fd), 'err', 'This order has no refundable Stripe payment.')
+  if (!(await stripeQuota(user.id, 'refund'))) {
+    return back(dash(fd), 'err', 'Too many refund attempts. Please wait and try again.')
+  }
   try {
     await getStripe().refunds.create({ payment_intent: payment.stripe_payment_intent }, { idempotencyKey: `refund-${p.data.id}` })
   } catch {
@@ -319,10 +361,13 @@ export async function upgrade(fd: FormData) {
     price = getStripePriceId(p.data.plan)
     getStripeSecretKey()
     getStripeWebhookSecret()
-    billingReady = !!price && !!process.env.SITE_URL
+    billingReady = !!price && !!SITE()
   } catch { /* missing or wrong-mode credentials disable billing */ }
   if (!billingReady) {
     return back(dash(fd), 'err', 'Test billing is not fully configured yet. Please try again later.')
+  }
+  if (!(await stripeQuota(user.id, 'checkout'))) {
+    return back(dash(fd), 'err', 'Too many checkout attempts. Please wait and try again.')
   }
 
   let checkoutUrl: string | null = null

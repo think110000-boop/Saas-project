@@ -1,27 +1,37 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/server'
+import { getSiteUrl } from '@/lib/integration-secrets'
 import { safeNext } from '@/lib/util'
 
 export async function GET(req: Request) {
-  const url = new URL(req.url)
-  const next = safeNext(url.searchParams.get('next'), '/booking')
-  const code = url.searchParams.get('code')
-  const providerError = url.searchParams.has('error') || url.searchParams.has('error_description')
+  const site = getSiteUrl()
+  if (!site) return new Response('Authentication callback is not configured.', { status: 503 })
 
-  if (!code || providerError) {
-    const failed = new URL('/login', url.origin)
-    failed.searchParams.set('next', next)
-    failed.searchParams.set('oauth_error', 'google')
-    return NextResponse.redirect(failed)
+  const requestUrl = new URL(req.url)
+  const siteOrigin = new URL(site).origin
+  if (requestUrl.origin !== siteOrigin) {
+    return new Response('Authentication callback origin rejected.', { status: 403 })
   }
 
-  const { error } = await (await createClient()).auth.exchangeCodeForSession(code)
-  if (error) {
-    const failed = new URL('/login', url.origin)
-    failed.searchParams.set('next', next)
-    failed.searchParams.set('oauth_error', 'google')
-    return NextResponse.redirect(failed)
+  const next = safeNext(requestUrl.searchParams.get('next'), '/booking')
+  const code = requestUrl.searchParams.get('code')
+  const providerError = requestUrl.searchParams.has('error') || requestUrl.searchParams.has('error_description')
+
+  const failed = () => {
+    const target = new URL('/login', site)
+    target.searchParams.set('next', next)
+    target.searchParams.set('oauth_error', 'google')
+    return NextResponse.redirect(target)
   }
 
-  return NextResponse.redirect(new URL(next, url.origin))
+  if (!code || code.length > 2048 || providerError) return failed()
+
+  try {
+    const { error } = await (await createClient()).auth.exchangeCodeForSession(code)
+    if (error) return failed()
+  } catch {
+    return failed()
+  }
+
+  return NextResponse.redirect(new URL(next, site))
 }

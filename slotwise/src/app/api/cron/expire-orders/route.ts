@@ -1,12 +1,12 @@
 import { timingSafeEqual } from 'node:crypto'
 import { createAdmin, getStripe } from '@/lib/server'
-import { getStripeSecretKey } from '@/lib/integration-secrets'
+import { getCronSecret, getStripeSecretKey } from '@/lib/integration-secrets'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 function authorized(request: Request) {
-  const secret = process.env.CRON_SECRET
+  const secret = getCronSecret()
   const supplied = request.headers.get('authorization') ?? ''
   if (!secret || !supplied.startsWith('Bearer ')) return false
   const a = Buffer.from(supplied)
@@ -16,7 +16,7 @@ function authorized(request: Request) {
 
 /** Release abandoned stock only after Stripe confirms the Checkout Session is expired. */
 export async function GET(request: Request) {
-  if (!authorized(request)) return new Response('unauthorized', { status: 401 })
+  if (!authorized(request)) return new Response('unauthorized', { status: 401, headers: { 'Cache-Control': 'no-store' } })
   try { getStripeSecretKey() } catch { return Response.json({ error: 'payment service not configured' }, { status: 503 }) }
 
   const db = createAdmin()
@@ -37,7 +37,7 @@ export async function GET(request: Request) {
     if (order.stripe_session_id) {
       try {
         let checkout = await getStripe().checkout.sessions.retrieve(order.stripe_session_id)
-        if (checkout.payment_status === 'paid') {
+        if (checkout.livemode || checkout.payment_status === 'paid') {
           deferred++
           continue
         }
@@ -51,7 +51,7 @@ export async function GET(request: Request) {
         } else if (checkout.status === 'open') {
           checkout = await getStripe().checkout.sessions.expire(order.stripe_session_id)
         }
-        if (checkout.status !== 'expired' && checkout.status !== 'complete') {
+        if (checkout.livemode || (checkout.status !== 'expired' && checkout.status !== 'complete')) {
           deferred++
           continue
         }
@@ -73,7 +73,13 @@ export async function GET(request: Request) {
     db.from('stripe_events').delete().lt('received_at', new Date(Date.now() - 90 * 864e5).toISOString()),
     db.from('shopify_webhook_events').delete().lt('received_at', new Date(Date.now() - 90 * 864e5).toISOString()),
     db.from('mimi_usage').delete().lt('created_at', new Date(Date.now() - 30 * 864e5).toISOString()),
+    db.from('stripe_api_usage').delete().lt('created_at', new Date(Date.now() - 30 * 864e5).toISOString()),
+    db.from('auth_login_attempts').delete().lt('updated_at', new Date(Date.now() - 30 * 864e5).toISOString()),
+    db.from('shopify_oauth_states').delete().lt('expires_at', new Date(Date.now() - 864e5).toISOString()),
   ])
 
-  return Response.json({ checked: orders?.length ?? 0, released, deferred })
+  return Response.json(
+    { checked: orders?.length ?? 0, released, deferred },
+    { headers: { 'Cache-Control': 'no-store' } },
+  )
 }

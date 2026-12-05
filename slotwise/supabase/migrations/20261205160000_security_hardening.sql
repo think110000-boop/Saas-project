@@ -23,7 +23,6 @@ alter function public.limit_messages() set search_path = pg_catalog, public;
 alter function public.log_change() set search_path = pg_catalog, public;
 alter function public.org_role_of(uuid) set search_path = pg_catalog, public;
 alter function public.revenue_summary(uuid) set search_path = pg_catalog, public;
-alter function public.rls_auto_enable() set search_path = pg_catalog, public;
 alter function public.store_plan(uuid) set search_path = pg_catalog, public;
 alter function public.taken_slots(uuid, timestamptz, timestamptz) set search_path = pg_catalog, public;
 -- Also pin the search path of the non-definer trigger helpers.
@@ -336,7 +335,9 @@ end;
 $$;
 
 -- Server-owned payment cancellation remains idempotent and cannot be called by browser roles.
-create or replace function public.cancel_pending_order(p_order uuid)
+drop function if exists public.cancel_pending_order(uuid);
+
+create or replace function public.cancel_pending_order(p_order uuid, p_session_id text default null)
 returns void
 language plpgsql
 security definer
@@ -347,7 +348,8 @@ begin
     raise exception 'FORBIDDEN: order cancellation is server-only';
   end if;
   update public.orders set status = 'canceled'
-   where id = p_order and status = 'pending';
+   where id = p_order and status = 'pending'
+     and (p_session_id is null or stripe_session_id = p_session_id);
   if found then
     update public.products p
        set stock_count = p.stock_count + i.quantity
@@ -484,7 +486,7 @@ grant execute on function public.revenue_summary(uuid) to authenticated;
 grant execute on function public.admin_orders(uuid) to authenticated;
 grant execute on function public.order_item_count(uuid) to authenticated;
 grant execute on function public.check_and_reserve_inventory(uuid, jsonb, uuid) to service_role;
-grant execute on function public.cancel_pending_order(uuid) to service_role;
+grant execute on function public.cancel_pending_order(uuid, text) to service_role;
 grant execute on function public.consume_mimi_quota(uuid, text) to service_role;
 
 -- Idempotency ledger for Shopify mandatory privacy and uninstall webhooks.

@@ -1,5 +1,3 @@
--- Atomically enforce both per-account and shared Groq organization limits.
--- A global advisory lock serializes quota checks across Vercel instances.
 create or replace function consume_mimi_quota()
 returns text
 language plpgsql
@@ -33,7 +31,5 @@ $$;
 
 revoke all on function consume_mimi_quota() from public, anon;
 grant execute on function consume_mimi_quota() to authenticated;
-
--- Prevent callers from forging quota rows or racing the atomic limit function.
 revoke insert on mimi_usage from anon, authenticated;
 revoke usage, select on sequence mimi_usage_id_seq from anon, authenticated;

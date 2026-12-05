@@ -1,5 +1,3 @@
--- Shopify OAuth connections are private server-side credentials.
--- No browser role receives SELECT/INSERT/UPDATE/DELETE access to token material.
 create table shopify_connections (
   org_id uuid primary key references organizations(id) on delete cascade,
   shop_domain text not null unique check (shop_domain ~ '^[a-z0-9][a-z0-9-]*\.myshopify\.com$'),
@@ -12,9 +10,7 @@ create table shopify_connections (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
-
 alter table shopify_connections enable row level security;
 revoke all on shopify_connections from anon, authenticated;
 grant all on shopify_connections to service_role;
-
 create index shopify_connections_shop_domain_idx on shopify_connections(shop_domain);

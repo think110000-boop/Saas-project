@@ -32,13 +32,13 @@ export async function middleware(request: NextRequest) {
   const supabaseUrl = mode === 'sandbox'
     ? process.env.NEXT_PUBLIC_SUPABASE_URL_SANDBOX
     : mode === 'live'
-      ? (process.env.NEXT_PUBLIC_SUPABASE_URL_LIVE ?? process.env.NEXT_PUBLIC_SUPABASE_URL)
-      : process.env.NODE_ENV === 'production' ? undefined : process.env.NEXT_PUBLIC_SUPABASE_URL
+      ? process.env.NEXT_PUBLIC_SUPABASE_URL_LIVE
+      : undefined
   const supabasePublishableKey = mode === 'sandbox'
     ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY_SANDBOX
     : mode === 'live'
-      ? (process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY_LIVE ?? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)
-      : process.env.NODE_ENV === 'production' ? undefined : process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+      ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY_LIVE
+      : undefined
   if (!supabaseUrl || !supabasePublishableKey) {
     return NextResponse.json({ error: 'Environment database is not configured.' }, { status: 503, headers: { 'Cache-Control': 'no-store' } })
   }
@@ -120,6 +120,45 @@ export async function middleware(request: NextRequest) {
 
   const { data: { user } } = await supabase.auth.getUser()
   const { pathname } = request.nextUrl
+
+  // Complete the second-stage CAPTCHA after authentication (including Google OAuth).
+  // Every protected page and non-webhook API request passes this gate; protected
+  // handlers also verify the timestamp themselves before costly or sensitive work.
+  const captchaExempt =
+    pathname === '/captcha' ||
+    pathname.startsWith('/captcha/') ||
+    pathname === '/api/captcha/verify' ||
+    pathname.startsWith('/auth/') ||
+    pathname.startsWith('/api/webhooks/')
+
+  if (user && !captchaExempt) {
+    const { data: profile, error } = await supabase
+      .from('member_profiles')
+      .select('captcha_verified_at')
+      .eq('user_id', user.id)
+      .maybeSingle()
+
+    const verifiedAt = profile?.captcha_verified_at ? Date.parse(profile.captcha_verified_at) : NaN
+    const isVerified = !error && Number.isFinite(verifiedAt) &&
+      verifiedAt <= Date.now() && Date.now() - verifiedAt < 24 * 60 * 60 * 1000
+
+    if (!isVerified) {
+      if (pathname.startsWith('/api/')) {
+        return applySecurityHeaders(
+          NextResponse.json(
+            { error: 'Complete human verification before continuing.' },
+            { status: 403, headers: { 'Cache-Control': 'no-store' } },
+          ),
+          contentSecurityPolicy,
+        )
+      }
+      const url = request.nextUrl.clone()
+      url.pathname = '/captcha'
+      url.search = ''
+      url.searchParams.set('next', `${pathname}${request.nextUrl.search}`)
+      return applySecurityHeaders(NextResponse.redirect(url), contentSecurityPolicy)
+    }
+  }
 
   if (!user && (pathname === '/scheduled' || pathname.startsWith('/scheduled/'))) {
     const url = request.nextUrl.clone()

@@ -25,11 +25,11 @@ Create two separate Arcjet sites in the Arcjet Console:
 
 Arcjet runs before Supabase session refresh in Next middleware. It applies Shield, bot detection, and a per-IP 180 requests / 60 seconds limit. Verified search engines and uptime monitors are allowlisted; other detected bots are denied. Stripe and Shopify webhook routes use a separate Arcjet profile with Shield and a 90 requests / 60 seconds IP limit, but no browser-bot rule because providers deliver signed webhook requests.
 
-The tenant integration-status endpoint adds a second 30 requests / 60 seconds account limit after the signed-in owner/admin and tenant membership have been verified. Mimi receives a 30 requests / 60 seconds per-user burst limit and local sensitive-information screening before its existing hourly database quota and before any Groq call. Account/user identifiers are SHA-256 pseudonymized before being used as Arcjet rate-limit characteristics. The built-in Arcjet detector blocks email addresses, phone numbers, IP addresses and payment-card numbers locally; the prompt body is not sent to Arcjet for this check. A separate local pattern guard also blocks common API keys, access tokens and private-key headers before any Groq request.
+The tenant integration-status endpoint adds a second 30 requests / 60 seconds account limit after the signed-in owner/admin and tenant membership have been verified. Mimi receives a 30 requests / 60 seconds per-user burst limit and local sensitive-information screening before its server-side quota reservation. Each request reserves the global/user/IP budget before invoking Meta Llama Prompt Guard 2 86M, which screens the current and most recent prior user turn before the primary Groq model. The global Mimi quota is capped at 10 requests/minute to stay within the classifier's published 30 RPM limit even when two turns are screened. Account/user identifiers are SHA-256 pseudonymized before being used as Arcjet rate-limit characteristics. The built-in Arcjet detector blocks email addresses, phone numbers, IP addresses and payment-card numbers locally; the prompt body is not sent to Arcjet for this check. A separate local pattern guard also blocks common API keys, access tokens and private-key headers before any Groq request.
 
 Production and Preview fail closed with HTTP 503 if the appropriate Arcjet key is missing or Arcjet cannot make a decision. Do not deploy until both environment-specific keys are configured.
 
-Arcjet request protection sends request metadata (including IP address, headers, host/path/query and the hashed custom rate-limit characteristic) to Arcjet for decisions. Mimi's sensitive-information scan is local and does not send prompt text to Arcjet. Cloud prompt-injection analysis remains disabled unless separately approved.
+Arcjet request protection sends request metadata (including IP address, headers, host/path/query and the hashed custom rate-limit characteristic) to Arcjet for decisions. Mimi's sensitive-information scan is local and does not send prompt text to Arcjet. Prompt text is sent to Groq for the primary completion and to the Groq-hosted Prompt Guard 2 classifier; no prompt text is sent to Arcjet.
 
 ## Vercel environment mapping
 
@@ -54,7 +54,7 @@ The existing unsuffixed `STRIPE_SECRET_KEY` and `GROQ_API_KEY` variables are del
 
 Generate each Shopify encryption key independently using `openssl rand -base64 32`. Keep the keys in a password manager or secret manager, not in Git.
 
-Arcjet's cloud prompt-injection detector is intentionally not enabled in this rollout: that feature sends the prompt text to Arcjet for analysis. Mimi keeps its existing server-side system policy and deterministic blocked-pattern checks, while the added sensitive-information detector runs locally. Enable cloud prompt analysis only after explicitly approving that prompt-text data flow.
+Arcjet's cloud prompt-injection detector remains disabled because it would send prompt text to Arcjet. Prompt-injection screening is instead performed by Groq-hosted Meta Llama Prompt Guard 2 86M, using the same environment-specific Groq key already required for Mimi. The classifier fails closed on errors, timeouts, unknown labels, or provider rate limits. Review `docs/MIMI_PROMPT_INJECTION.md` for the complete data flow and known limitations.
 
 ## Provider blast-radius controls
 

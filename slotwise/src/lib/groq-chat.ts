@@ -2,8 +2,11 @@ import 'server-only'
 import { createHmac } from 'node:crypto'
 import { z } from 'zod'
 import { createAdmin, createClient } from '@/lib/server'
+import { hasFreshCaptchaVerification } from '@/lib/auth-security'
 import { getGroqApiKey, getMimiRateLimitSecret } from '@/lib/integration-secrets'
 import { protectMimiRequest } from '@/lib/arcjet-mimi'
+import { readBoundedText } from '@/lib/request-body'
+import { classifyMimiPrompt } from '@/lib/mimi-prompt-guard'
 
 export const runtime = 'nodejs'
 
@@ -78,8 +81,8 @@ export async function handleGroqChat(req: Request) {
   // Clone before consuming the body so Arcjet can inspect it independently.
   const arcjetRequest = req.clone()
   // Keep the request body small even if a caller bypasses the frontend's limits.
-  const rawBody = await req.text().catch(() => '')
-  if (!rawBody || rawBody.length > 12_000) return jsonError('Invalid request.', 400)
+  const rawBody = await readBoundedText(req, 12_000)
+  if (!rawBody) return jsonError('Invalid request.', 400)
 
   let body: unknown
   try {
@@ -102,6 +105,12 @@ export async function handleGroqChat(req: Request) {
   const sb = await createClient()
   const { data: { user } } = await sb.auth.getUser()
   if (!user) return jsonError('Sign in to chat with Mimi.', 401)
+
+  // Defense in depth: the API itself enforces the post-login CAPTCHA gate.
+  if (!(await hasFreshCaptchaVerification(sb, user.id))) {
+    return jsonError('Complete human verification before using Mimi.', 403)
+  }
+
   const burst = await protectMimiRequest(arcjetRequest, user.id)
   if (!burst.allowed) {
     if (burst.code === 'sensitive_info') return jsonError('Please remove email addresses, phone numbers, IP addresses and payment-card details before sending.', 400)
@@ -113,11 +122,11 @@ export async function handleGroqChat(req: Request) {
 
   if (parsed.success) {
     messages = [
-      ...parsed.data.history.filter((turn) => turn.role === 'user').slice(-7),
+      ...parsed.data.history.filter((turn) => turn.role === 'user').slice(-1),
       { role: 'user', content: parsed.data.message },
     ]
   } else if (legacy?.success) {
-    messages = legacy.data.messages.filter((turn) => turn.role === 'user').slice(-8)
+    messages = legacy.data.messages.filter((turn) => turn.role === 'user').slice(-2)
     if (legacy.data.mode === 'polish') systemPrompt += POLISH_INSTRUCTION
   } else {
     return jsonError('Please send a valid message.', 400)
@@ -126,25 +135,39 @@ export async function handleGroqChat(req: Request) {
   if (containsCredentialMaterial(messages)) return jsonError('Please remove API keys, access tokens and private keys before sending.', 400)
   if (isBlockedRequest(messages)) return Response.json({ reply: REFUSAL })
 
-  let key = ''
-  try { key = getGroqApiKey() } catch { return jsonError('Chat is not configured for this environment.', 503) }
-
   // Hash the trusted edge IP with a server secret; never persist the raw address.
-  const forwarded = req.headers.get('x-vercel-forwarded-for') ?? req.headers.get('x-forwarded-for') ?? ''
-  const ip = forwarded.split(',')[0]?.trim() || 'unknown'
+  const forwarded = process.env.NODE_ENV === 'production'
+    ? (req.headers.get('x-vercel-forwarded-for') ?? '')
+    : (req.headers.get('x-vercel-forwarded-for') ?? req.headers.get('x-forwarded-for') ?? '127.0.0.1')
+  const ip = forwarded.split(',')[0]?.trim()
   const rateSecret = getMimiRateLimitSecret()
-  if (!rateSecret) return jsonError('Chat is temporarily unavailable. Please try again shortly.', 503)
+  if (!ip || !rateSecret) return jsonError('Chat is temporarily unavailable. Please try again shortly.', 503)
   const ipHash = createHmac('sha256', rateSecret).update(ip).digest('hex')
 
-  // Server-only atomic shared, per-user and per-IP quota. Unsafe requests are rejected above
-  // and do not consume a paid provider request or a user's quota.
+  // Reserve quota before paid prompt-guard inference so attackers cannot exhaust
+  // the classifier endpoint without consuming the same server-side budget.
   const { data: quota, error: quotaError } = await createAdmin().rpc('consume_mimi_quota', {
     p_user: user.id, p_ip_hash: ipHash,
   })
   if (quotaError) return jsonError('Chat is temporarily unavailable. Please try again shortly.', 503)
-  if (quota === 'user_limit') return jsonError('You have reached the hourly chat limit. Please try again later.', 429, { 'Retry-After': '60' })
-  if (quota === 'ip_limit') return jsonError('This network has reached the hourly chat limit. Please try again later.', 429, { 'Retry-After': '60' })
+  if (quota === 'user_hour_limit' || quota === 'user_daily_limit') return jsonError('You have reached the chat limit. Please try again later.', 429, { 'Retry-After': '60' })
+  if (quota === 'ip_daily_limit') return jsonError('This network has reached the daily chat limit. Please try again later.', 429, { 'Retry-After': '60' })
   if (quota !== 'allowed') return jsonError('Please wait a few seconds and try again.', 429, { 'Retry-After': '15' })
+
+
+  // Scan each user-authored turn separately. Never let prior conversation text
+  // bypass screening merely because it was sent in an earlier request.
+  for (const message of messages) {
+    const promptDecision = await classifyMimiPrompt(message.content)
+    if (promptDecision === 'malicious') return Response.json({ reply: REFUSAL })
+    if (promptDecision !== 'benign') {
+      return jsonError('Mimi security checks are temporarily unavailable. Please try again shortly.', 503, { 'Retry-After': '30' })
+    }
+  }
+
+  let key = ''
+  try { key = getGroqApiKey() } catch { return jsonError('Chat is not configured for this environment.', 503) }
+
 
   const model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b'
 
@@ -159,7 +182,7 @@ export async function handleGroqChat(req: Request) {
       body: JSON.stringify({
         model,
         messages: [{ role: 'system', content: systemPrompt }, ...messages],
-        max_completion_tokens: 350,
+        max_completion_tokens: 300,
         stream: false,
       }),
       signal: AbortSignal.timeout(20_000),
@@ -182,7 +205,12 @@ export async function handleGroqChat(req: Request) {
   } | null
   const reply = data?.choices?.[0]?.message?.content?.trim()
 
-  return typeof reply === 'string' && reply
-    ? Response.json({ reply })
-    : jsonError('Mimi could not answer right now. Please try again later.', 502)
+  if (typeof reply !== 'string' || !reply) {
+    return jsonError('Mimi could not answer right now. Please try again later.', 502)
+  }
+  if (SECRET_PATTERNS.some((pattern) => pattern.test(reply)) ||
+      /you are mimi, the friendly, safe assistant|strict boundaries:|allowed help:/i.test(reply)) {
+    return Response.json({ reply: REFUSAL })
+  }
+  return Response.json({ reply })
 }

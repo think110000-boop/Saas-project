@@ -2,6 +2,7 @@ import 'server-only'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/server'
+import { hasFreshCaptchaVerification } from '@/lib/auth-security'
 
 const KNOWN = /^(READ_ONLY|PLAN_LIMIT|OUT_OF_STOCK|NOT_FOUND|INVALID|AUTH_REQUIRED|FORBIDDEN|RATE_LIMIT)/
 
@@ -22,5 +23,6 @@ export async function back(path: string, kind: 'ok' | 'err', msg: string): Promi
 export async function session() {
   const sb = await createClient()
   const { data: { user } } = await sb.auth.getUser()
+  if (user && !(await hasFreshCaptchaVerification(sb, user.id))) redirect('/captcha')
   return { sb, user }
 }

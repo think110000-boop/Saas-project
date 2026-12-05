@@ -1,7 +1,8 @@
 import type Stripe from 'stripe'
 import { createAdmin, getStripe } from '@/lib/server'
 import { protectIncoming } from '@/lib/arcjet'
-import { getStripeWebhookSecret } from '@/lib/integration-secrets'
+import { getStripePriceId, getStripeWebhookSecret } from '@/lib/integration-secrets'
+import { readBoundedText } from '@/lib/request-body'
 
 export const runtime = 'nodejs'
 
@@ -33,10 +34,13 @@ export async function POST(req: Request) {
   }
   let event: Stripe.Event
   try {
-    event = stripe.webhooks.constructEvent(await req.text(), sig, webhookSecret)
+    const rawBody = await readBoundedText(req, 1_048_576)
+    if (!rawBody) return new Response('invalid payload', { status: 400 })
+    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret)
   } catch {
     return new Response('invalid signature', { status: 400 })
   }
+  if (event.livemode) return new Response('live Stripe events are not accepted', { status: 400 })
 
   // 2. Idempotency: each event id is processed once.
   const db = createAdmin() // 3. Only now do we use the service role to write.
@@ -76,7 +80,7 @@ export async function POST(req: Request) {
       case 'checkout.session.expired':
       case 'checkout.session.async_payment_failed': {
         const s = event.data.object as Stripe.Checkout.Session
-        if (s.metadata?.order_id) await must(db.rpc('cancel_pending_order', { p_order: s.metadata.order_id }))
+        if (s.metadata?.order_id) await must(db.rpc('cancel_pending_order', { p_order: s.metadata.order_id, p_session_id: s.id }))
         break
       }
       case 'customer.subscription.created':
@@ -87,7 +91,13 @@ export async function POST(req: Request) {
         const status = event.type === 'customer.subscription.deleted' ? 'canceled' : STATUS[sub.status]
         if (!orgId || !status) break
         const price = sub.items.data[0]?.price.id
-        const plan = price === process.env.STRIPE_PRICE_ENTERPRISE ? 'enterprise' : price === process.env.STRIPE_PRICE_PRO ? 'pro' : undefined
+        let proPrice = ''
+        let enterprisePrice = ''
+        try {
+          proPrice = getStripePriceId('pro')
+          enterprisePrice = getStripePriceId('enterprise')
+        } catch { /* missing selected-mode prices cannot activate a paid plan */ }
+        const plan = price === enterprisePrice ? 'enterprise' : price === proPrice ? 'pro' : undefined
         await must(db.from('subscriptions').update({
           status, ...(plan && { plan }),
           stripe_subscription_id: sub.id,

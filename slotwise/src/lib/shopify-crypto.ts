@@ -1,6 +1,6 @@
 import 'server-only'
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { getShopifyApiSecret, getShopifyTokenEncryptionKey } from '@/lib/integration-secrets'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { getShopifyAllowedShops, getShopifyApiSecret, getShopifyScopes, getShopifyTokenEncryptionKey } from '@/lib/integration-secrets'
 
 function secret() {
   const value = getShopifyTokenEncryptionKey()
@@ -38,4 +38,17 @@ export function shopifyHmac(message: string) {
 export function signShopifyState(payload: string) {
   const key = getShopifyApiSecret()
   return createHmac('sha256', key).update(payload).digest('base64url')
+}
+
+export function hashShopifyNonce(nonce: string) {
+  return createHash('sha256').update(nonce).digest('hex')
+}
+
+export function isAllowedShopDomain(shop: string) {
+  return /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop) &&
+    getShopifyAllowedShops().includes(shop.toLowerCase())
+}
+
+export function allowedShopifyScopes() {
+  return getShopifyScopes()
 }

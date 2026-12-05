@@ -1,5 +1,6 @@
 import 'server-only'
 import { createClient, createAdmin } from '@/lib/server'
+import { hasFreshCaptchaVerification } from '@/lib/auth-security'
 import { integrationReadiness } from '@/lib/integration-secrets'
 import { protectAccountRequest } from '@/lib/arcjet'
 
@@ -21,6 +22,7 @@ export async function readAccountIntegrationStatus(accountId: string, request: R
   const userClient = await createClient()
   const { data: { user }, error: authError } = await userClient.auth.getUser()
   if (authError || !user) return denied(401)
+  if (!(await hasFreshCaptchaVerification(userClient, user.id))) return denied(403)
 
   const { data: membership, error: membershipError } = await userClient
     .from('org_members')

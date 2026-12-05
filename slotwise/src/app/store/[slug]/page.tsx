@@ -5,6 +5,7 @@ import { LocalTime, SlotPicker } from '@/components/client'
 import { createClient, getStripe } from '@/lib/server'
 import { MOCK_STORES } from '@/lib/mock-stores'
 import { money } from '@/lib/util'
+import { getStripeSecretKey } from '@/lib/integration-secrets'
 import { bookSlot, buy, buyMockProduct } from '../../actions'
 
 export default async function Store({ params, searchParams }: {
@@ -17,12 +18,20 @@ export default async function Store({ params, searchParams }: {
   if (mockStore) {
     const { checkout, session_id } = await searchParams
     let paymentConfirmed = false
-    if (checkout === 'success' && session_id && process.env.STRIPE_SECRET_KEY?.startsWith('sk_test_')) {
+    let sandboxReady = false
+    try { sandboxReady = getStripeSecretKey().startsWith('rk_test_') } catch { /* fail closed */ }
+    if (checkout === 'success' && session_id && sandboxReady) {
       try {
         const session = await getStripe().checkout.sessions.retrieve(session_id)
-        paymentConfirmed = session.payment_status === 'paid' &&
+        const productId = session.metadata?.mock_product_id
+        paymentConfirmed = session.livemode === false &&
+          session.payment_status === 'paid' &&
+          session.mode === 'payment' &&
           session.metadata?.checkout_type === 'slotwise_mock_store' &&
-          session.metadata?.mock_store_slug === mockStore.slug
+          session.metadata?.mock_store_slug === mockStore.slug &&
+          !!productId &&
+          mockStore.products.some((product) => product.id === productId) &&
+          session.client_reference_id === `mock:${mockStore.slug}:${productId}`
       } catch {
         paymentConfirmed = false
       }

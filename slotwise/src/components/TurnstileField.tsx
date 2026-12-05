@@ -9,34 +9,38 @@ declare global {
       render: (container: HTMLElement, options: {
         sitekey: string
         action: string
-        theme: 'light' | 'dark' | 'auto'
         callback: (token: string) => void
-        'expired-callback': () => void
-        'error-callback': () => void
+        'error-callback'?: () => void
+        'expired-callback'?: () => void
+        theme?: 'light' | 'dark' | 'auto'
       }) => string
       remove: (widgetId: string) => void
+      reset: (widgetId: string) => void
     }
   }
 }
 
-export default function TurnstileField() {
+export default function TurnstileField({ siteKey }: { siteKey: string }) {
   const id = useId()
   const container = useRef<HTMLDivElement>(null)
   const widgetId = useRef<string | null>(null)
   const [ready, setReady] = useState(false)
   const [token, setToken] = useState('')
-  const siteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY
 
   useEffect(() => {
     if (!ready || !siteKey || !container.current || !window.turnstile) return
-    widgetId.current = window.turnstile.render(container.current, {
-      sitekey: siteKey,
-      action: 'slotwise-auth',
-      theme: 'auto',
-      callback: (value) => setToken(value),
-      'expired-callback': () => setToken(''),
-      'error-callback': () => setToken(''),
-    })
+    try {
+      widgetId.current = window.turnstile.render(container.current, {
+        sitekey: siteKey,
+        action: 'slotwise-auth',
+        theme: 'auto',
+        callback: (value) => setToken(value),
+        'expired-callback': () => setToken(''),
+        'error-callback': () => setToken(''),
+      })
+    } catch {
+      setToken('')
+    }
     return () => {
       if (widgetId.current && window.turnstile) window.turnstile.remove(widgetId.current)
       widgetId.current = null
@@ -51,6 +55,7 @@ export default function TurnstileField() {
             src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
             strategy="afterInteractive"
             onReady={() => setReady(true)}
+            onError={() => setToken('')}
           />
           <div id={id} ref={container} aria-label="Human verification" />
           <input type="hidden" name="captchaToken" value={token} />
